@@ -1,6 +1,8 @@
 import math
 import numpy as np
 import os
+import re
+import xml.etree.ElementTree as ET
 import rasterio as rio
 from skimage import transform
 from tqdm import tqdm
@@ -161,21 +163,42 @@ def sentinel2_loader(scene,resolution=10,verbose=False):
 
         data.append(band_data)
 
-    data = np.stack(data,axis=0)
+    data = np.stack(data,axis=0).astype('float32')
 
-    # Normalize
-    try:
-        processing_baseline = int(scene.split('_')[-2][2])
-    except:
-        processing_baseline = 2
-        print('Warning: scene processing baseline not found in scene name. Does the .SAFE folder have its original name? Assuming band offset is not needed.')
-
-    if processing_baseline >= 4:
-        data = (data.astype('float32')-1000)/10_000
-    else:
-        data = data.astype('float32')/10_000
+    # Convert DN to TOA reflectance: (DN + RADIO_ADD_OFFSET) / QUANTIFICATION_VALUE
+    quantification, offsets = sentinel2_radiometry(scene)
+    data = (data + offsets[:,None,None]) / quantification
 
     return data
+
+def sentinel2_radiometry(scene):
+    """
+    Returns (quantification_value, per-band offsets) for converting the DN of an L1C .SAFE
+    product to TOA reflectance, with offsets in SENTINEL2_BANDS order.
+
+    Products from processing baseline 04.00 onwards (January 2022, and every product in the
+    Collection-1 reprocessing, baseline 05.xx) store DN = 10000*reflectance + 1000, and declare
+    this in MTD_MSIL1C.xml. The metadata is read first; if it is missing, the baseline is taken
+    from the product name (the N<xxyy> field).
+    """
+    names = [b['name'] for b in SENTINEL2_BANDS]
+    mtd = os.path.join(scene,'MTD_MSIL1C.xml')
+    if os.path.exists(mtd):
+        root = ET.parse(mtd).getroot()
+        quant = root.find('.//QUANTIFICATION_VALUE')
+        quantification = float(quant.text) if quant is not None else 10_000.
+        # band_id indexes B01, B02, ..., B08, B8A, B09, ..., B12, the same order as SENTINEL2_BANDS
+        offsets = np.zeros(len(names),dtype='float32')
+        for node in root.findall('.//RADIO_ADD_OFFSET'):
+            offsets[int(node.get('band_id'))] = float(node.text)
+        return quantification, offsets
+
+    match = re.search(r'_N(\d{2})(\d{2})_', os.path.basename(os.path.normpath(scene)))
+    if match is None:
+        warn('No MTD_MSIL1C.xml in {} and no processing baseline (N<xxyy>) in its name. Assuming no radiometric offset, which is wrong for baseline 04.00 and later.'.format(scene))
+        return 10_000., np.zeros(len(names),dtype='float32')
+    offset = -1000. if int(match.group(1)) >= 4 else 0.
+    return 10_000., np.full(len(names),offset,dtype='float32')
 
 def landsat89_loader(scene,resolution=30,verbose=False):
     # Simple loader function for a folder containing the bands' .TIF files
